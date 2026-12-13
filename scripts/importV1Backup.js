@@ -1,31 +1,25 @@
 // ============================================================================
 // backend/scripts/importV1Backup.js
-// Rôle : Importer une sauvegarde JSON Nero ERP V1 dans Nero Compta V2
-//        de manière idempotente, chiffrée (AES-256-GCM) et réutilisable
-//        en test comme en production.
+// Rôle : Importer proprement une sauvegarde JSON Nero ERP V1 dans Nero Compta
+// de manière idempotente, chiffrée (AES-256-GCM) et vérifiable en --dry-run.
 //
 // Usage (depuis backend/) :
-//   1. Simulation sans écriture :
-//      node scripts/importV1Backup.js ../Backup_Nero_ERP_Admin_2026-12-03.json --dry-run
+// 1. Simulation sans aucune écriture en base :
+//    node scripts/importV1Backup.js ../Backup_Nero_ERP_Admin_2026-12-03.json --dry-run
 //
-//   2. Import réel (si le compte ryano / ryanowafeu5@gmail.com existe déjà) :
-//      node scripts/importV1Backup.js ../Backup_Nero_ERP_Admin_2026-12-03.json
-//
-//   3. Import réel si le compte n'existe pas encore en base :
-//      IMPORT_USER_PASSWORD="TonMotDePasseFort!" node scripts/importV1Backup.js ../Backup_Nero_ERP_Admin_2026-12-03.json
+// 2. Import réel sur le compte existant (ryanowafeu5@gmail.com) :
+//    node scripts/importV1Backup.js ../Backup_Nero_ERP_Admin_2026-12-03.json
 //
 // Options :
-//   --dry-run                     Vérifie et affiche le plan sans rien écrire
-//   --payment-method=OTHER        MTN_MOMO | ORANGE_MONEY | CASH | CARD | OTHER (défaut: OTHER)
-//   --email=ryanowafeu5@gmail.com Email cible (défaut: ryanowafeu5@gmail.com)
-//   --username=ryano              Nom d'utilisateur cible (défaut: ryano)
+//   --dry-run                       Vérifie et affiche le plan sans rien écrire
+//   --payment-method=ORANGE_MONEY   MTN_MOMO | ORANGE_MONEY | CASH | CARD | OTHER
+//   --email=ryanowafeu5@gmail.com   Email exact du compte cible en base
 // ============================================================================
 
 import 'dotenv/config';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import bcrypt from 'bcryptjs';
 import prisma from '../db.js';
 import { encrypt } from '../utils/crypto.js';
 
@@ -37,9 +31,9 @@ const PLATFORM_MAP = {
   NETFLIX: { name: 'Netflix', color: '#E50914', default_slots_per_profile: 2 },
   PRIME: { name: 'Prime Video', color: '#00A8E1', default_slots_per_profile: 2 },
   CRUNCHYROLL: { name: 'Crunchyroll', color: '#F47521', default_slots_per_profile: 2 },
+  SPOTIFY: { name: 'Spotify', color: '#1DB954', default_slots_per_profile: 1 },
 };
 
-const VALID_ACCOUNT_STATUSES = new Set(['ACTIVE', 'PAUSED', 'EXPIRED']);
 const VALID_SUB_STATUSES = new Set(['ACTIVE', 'EXPIRED', 'SUSPENDED', 'CANCELLED']);
 const VALID_PAYMENT_METHODS = new Set(['MTN_MOMO', 'ORANGE_MONEY', 'CASH', 'CARD', 'OTHER']);
 const VALID_EXPENSE_CATEGORIES = new Set([
@@ -49,6 +43,10 @@ const VALID_EXPENSE_CATEGORIES = new Set([
   'GRAPHIC_DESIGN',
   'OTHER',
 ]);
+
+const DISPOSABLE_EMAIL_DOMAINS = ['@nimonu.com'];
+const OPTION_B_GRACE_DAYS = 5;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 const DEFAULT_TEMPLATES = [
   {
@@ -89,16 +87,15 @@ const DEFAULT_TEMPLATES = [
 ];
 
 // ----------------------------------------------------------------------------
-// HELPERS
+// HELPERS CLI, DATES & NORMALISATION
 // ----------------------------------------------------------------------------
 
 function parseArgs(argv) {
   const args = argv.slice(2);
   let filePath = null;
   let dryRun = false;
-  let paymentMethod = 'OTHER';
+  let paymentMethod = 'ORANGE_MONEY';
   let targetEmail = 'ryanowafeu5@gmail.com';
-  let targetUsername = 'ryano';
 
   for (const arg of args) {
     if (arg === '--dry-run') {
@@ -107,8 +104,6 @@ function parseArgs(argv) {
       paymentMethod = arg.split('=')[1].trim().toUpperCase();
     } else if (arg.startsWith('--email=')) {
       targetEmail = arg.split('=')[1].trim().toLowerCase();
-    } else if (arg.startsWith('--username=')) {
-      targetUsername = arg.split('=')[1].trim();
     } else if (!arg.startsWith('--') && !filePath) {
       filePath = arg;
     }
@@ -125,7 +120,7 @@ function parseArgs(argv) {
     );
   }
 
-  return { filePath: path.resolve(filePath), dryRun, paymentMethod, targetEmail, targetUsername };
+  return { filePath: path.resolve(filePath), dryRun, paymentMethod, targetEmail };
 }
 
 /**
@@ -178,11 +173,84 @@ async function runInChunks(items, chunkSize, handler) {
   }
 }
 
-function getPlatformConfig(platformRaw) {
-  const key = String(platformRaw || 'OTHER').trim().toUpperCase();
-  if (PLATFORM_MAP[key]) return PLATFORM_MAP[key];
-  const fallbackName = key.charAt(0) + key.slice(1).toLowerCase();
+function cleanText(value, fallback = '') {
+  const trimmed = String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return trimmed || fallback;
+}
+
+function cleanProfileName(rawName) {
+  const cleaned = cleanText(rawName, 'Profil');
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+/**
+ * Normalise un numéro WhatsApp au format E.164 :
+ * - Supprime espaces, tirets, parenthèses et points
+ * - 9 chiffres camerounais commençant par 6 -> préfixe +237
+ * - +237 suivi de 8 chiffres -> insère le 6 initial manquant (+2376...)
+ * - Préserve les numéros internationaux déjà valides (+7..., +1..., etc.)
+ */
+function normalizeWhatsappNumber(rawPhone) {
+  let cleaned = String(rawPhone || '').replace(/[\s\-().\u00A0]/g, '');
+  if (cleaned.startsWith('00')) {
+    cleaned = '+' + cleaned.slice(2);
+  }
+
+  if (/^6\d{8}$/.test(cleaned)) {
+    return { phone: `+237${cleaned}`, fixType: 'ADDED_237_PREFIX' };
+  }
+  if (/^\+237\d{8}$/.test(cleaned)) {
+    return { phone: `+2376${cleaned.slice(4)}`, fixType: 'ADDED_MISSING_SIX' };
+  }
+  return { phone: cleaned, fixType: null };
+}
+
+function resolvePlatformKey(acct) {
+  const emailLower = String(acct.email_acct || '').trim().toLowerCase();
+  const rawKey = String(acct.platform_acct || 'OTHER').trim().toUpperCase();
+
+  // Correction métier validée : compte@spotify était rangé sous CRUNCHYROLL en V1
+  if (emailLower === 'compte@spotify' || (rawKey === 'CRUNCHYROLL' && emailLower.includes('spotify'))) {
+    return 'SPOTIFY';
+  }
+  return rawKey;
+}
+
+function getPlatformConfig(platformKey) {
+  if (PLATFORM_MAP[platformKey]) return PLATFORM_MAP[platformKey];
+  const fallbackName = platformKey.charAt(0) + platformKey.slice(1).toLowerCase();
   return { name: fallbackName, color: '#6366F1', default_slots_per_profile: 2 };
+}
+
+function isDisposableAccount(acct, platformKey) {
+  const emailLower = String(acct.email_acct || '').trim().toLowerCase();
+  if (platformKey === 'SPOTIFY' && emailLower === 'compte@spotify') return true;
+  return DISPOSABLE_EMAIL_DOMAINS.some((domain) => emailLower.endsWith(domain));
+}
+
+/**
+ * Option B propre : génère 1 cycle mensuel de start_date jusqu'au dernier mois
+ * d'activité du compte, avec une tolérance de 5 jours sur les comptes inactifs
+ * pour éviter les mois fantômes quand un abonnement finit 1 à 3 jours après le billing_day.
+ */
+function buildAccountPaymentCycles({ startDate, maxSubEndDate, hasActiveSubs, referenceDate }) {
+  const cycles = [];
+  for (let index = 0; index < 120; index += 1) {
+    const periodStart = addMonthsUTC(startDate, index);
+    if (periodStart > referenceDate) break;
+
+    const graceBoundary = new Date(periodStart.getTime() + OPTION_B_GRACE_DAYS * MS_PER_DAY);
+    const shouldInclude =
+      index === 0 || hasActiveSubs || (maxSubEndDate && graceBoundary < maxSubEndDate);
+
+    if (!shouldInclude) break;
+
+    const periodEnd = addMonthsUTC(startDate, index + 1);
+    cycles.push({ index, periodStart, periodEnd });
+  }
+  return cycles;
 }
 
 // ----------------------------------------------------------------------------
@@ -234,80 +302,278 @@ async function assertNoOwnershipConflicts(userId, backup) {
     const conflicts = await check.query(check.ids);
     if (conflicts.length > 0) {
       throw new Error(
-        `Conflit détecté : ${conflicts.length} enregistrement(s) ${check.label} de ce backup appartiennent déjà à un autre utilisateur. Import annulé.`
+        `Conflit détecté : ${conflicts.length} enregistrement(s) ${check.label} appartiennent déjà à un autre utilisateur. Import annulé.`
       );
     }
   }
 }
 
 // ----------------------------------------------------------------------------
-// RÉSOLUTION DU COMPTE UTILISATEUR CIBLE
+// RÉSOLUTION STRICTE DU COMPTE UTILISATEUR CIBLE (PAR EMAIL UNIQUEMENT)
 // ----------------------------------------------------------------------------
 
-async function resolveTargetUser({ targetEmail, targetUsername, dryRun }) {
-  const [byEmail, byUsername] = await Promise.all([
-    prisma.user.findUnique({ where: { email: targetEmail } }),
-    prisma.user.findUnique({ where: { username: targetUsername } }),
-  ]);
+async function resolveTargetUser({ targetEmail, dryRun }) {
+  let user = await prisma.user.findUnique({ where: { email: targetEmail } });
 
-  if (byEmail && byUsername && byEmail.id !== byUsername.id) {
-    throw new Error(
-      `Conflit de comptes : "${targetEmail}" et "${targetUsername}" correspondent à deux utilisateurs différents en base.`
-    );
-  }
-
-  let user = byEmail || byUsername;
-
-  if (user) {
-    console.log(`Compte cible trouvé : id=${user.id} (username=${user.username}, email=${user.email})`);
-    if (!dryRun) {
-      const updates = {};
-      if (!user.username) updates.username = targetUsername;
-      if (!user.email) updates.email = targetEmail;
-      if (!user.email_verified) updates.email_verified = true;
-      if (!user.onboarding_completed) updates.onboarding_completed = true;
-
-      if (Object.keys(updates).length > 0) {
-        user = await prisma.user.update({ where: { id: user.id }, data: updates });
-        console.log('Compte existant complété (sans toucher au mot de passe ni à Google OAuth).');
-      }
+  if (!user) {
+    const msg =
+      `Aucun compte trouvé en base pour l'email "${targetEmail}".\n` +
+      `Connecte-toi d'abord sur l'application avec ${targetEmail} (et vérifie que DATABASE_URL pointe bien vers Neon main), puis relance le script.`;
+    if (dryRun) {
+      console.log(`[DRY-RUN] ATTENTION : ${msg}`);
+      return null;
     }
-    return user;
+    throw new Error(msg);
   }
 
-  if (dryRun) {
-    console.log(
-      `[DRY-RUN] Aucun compte existant pour ${targetUsername} / ${targetEmail}. ` +
-        `En exécution réelle, crée d'abord le compte dans l'app ou fournis IMPORT_USER_PASSWORD.`
-    );
-    return null;
+  console.log(`Compte cible vérifié : id=${user.id} (email=${user.email}, username=${user.username || 'N/A'})`);
+
+  if (!dryRun) {
+    const updates = {};
+    if (!user.email_verified) updates.email_verified = true;
+    if (!user.onboarding_completed) updates.onboarding_completed = true;
+    if (Object.keys(updates).length > 0) {
+      user = await prisma.user.update({ where: { id: user.id }, data: updates });
+      console.log('Compte existant complété (email_verified / onboarding_completed) sans modifier l\'authentification.');
+    }
   }
 
-  const rawPassword = process.env.IMPORT_USER_PASSWORD;
-  if (!rawPassword || rawPassword.length < 8) {
-    throw new Error(
-      `Le compte "${targetUsername}" (${targetEmail}) n'existe pas encore en base.\n` +
-        `Option A (recommandée) : inscris-toi d'abord sur l'app avec ${targetEmail} / ${targetUsername}, puis relance ce script.\n` +
-        `Option B : relance avec IMPORT_USER_PASSWORD="UnMotDePasseFort(8+car)" pour créer le compte automatiquement.`
-    );
-  }
-
-  const passwordHash = await bcrypt.hash(rawPassword, 10);
-  user = await prisma.user.create({
-    data: {
-      username: targetUsername,
-      email: targetEmail,
-      password_hash: passwordHash,
-      role: 'OWNER',
-      language: 'fr',
-      currency: 'FCFA',
-      email_verified: true,
-      onboarding_completed: true,
-      alert_days_before: 3,
-    },
-  });
-  console.log(`Compte OWNER créé : username="${user.username}", email="${user.email}".`);
   return user;
+}
+
+// ----------------------------------------------------------------------------
+// PRÉPARATION & VALIDATION COMPLÈTE EN MÉMOIRE AVANT TOUTE ÉCRITURE
+// ----------------------------------------------------------------------------
+
+function buildImportPlan(backup, { paymentMethod, startOfTodayUTC }) {
+  const clientIds = new Set(backup.clients.map((c) => c.id_clt));
+  const profileToAccountId = new Map();
+  let totalProfiles = 0;
+
+  for (const acct of backup.accounts) {
+    if (!acct.password_acct) {
+      throw new Error(`Compte ${acct.id_acct} sans password_acct (champ obligatoire).`);
+    }
+    const profiles = Array.isArray(acct.Profiles) ? acct.Profiles : [];
+    totalProfiles += profiles.length;
+    for (const prof of profiles) {
+      profileToAccountId.set(prof.id_profil, acct.id_acct);
+    }
+  }
+
+  // 1. Préparation des clients + compteurs de normalisation téléphone
+  const phoneStats = { addedPrefix: 0, addedSix: 0, trimmedNames: 0 };
+  const preparedClients = backup.clients.map((clt) => {
+    const rawName = String(clt.name_clt || '');
+    const cleanedName = cleanText(rawName, 'Client sans nom');
+    if (cleanedName !== rawName) phoneStats.trimmedNames += 1;
+
+    const { phone, fixType } = normalizeWhatsappNumber(clt.whatsapp_number_clt);
+    if (fixType === 'ADDED_237_PREFIX') phoneStats.addedPrefix += 1;
+    if (fixType === 'ADDED_MISSING_SIX') phoneStats.addedSix += 1;
+
+    return {
+      id: clt.id_clt,
+      name: cleanedName,
+      whatsapp_number: phone,
+      note: clt.note_clt ? cleanText(clt.note_clt) : null,
+      created_at: clt.created_date_clt
+        ? parseDateSafe(clt.created_date_clt, `created_date_clt (${clt.id_clt})`)
+        : new Date(),
+    };
+  });
+
+  // 2. Validation et préparation des abonnements + suivi par compte
+  const subsByAccountId = new Map();
+  let activeSubsCount = 0;
+  let expiredSubsCount = 0;
+  let totalRevenue = 0;
+  const overpaidFixes = [];
+
+  const preparedSubscriptions = backup.subscriptions.map((sub) => {
+    if (!clientIds.has(sub.id_clt)) {
+      throw new Error(`Abonnement ${sub.id_subs} référence un client inconnu : ${sub.id_clt}`);
+    }
+    const accountId = profileToAccountId.get(sub.id_profil);
+    if (!accountId) {
+      throw new Error(`Abonnement ${sub.id_subs} référence un profil inconnu : ${sub.id_profil}`);
+    }
+
+    const startDate = parseDateSafe(sub.start_date_subs, `start_date_subs (${sub.id_subs})`);
+    const endDate = parseDateSafe(sub.end_date_subs, `end_date_subs (${sub.id_subs})`);
+    const durationValue = Math.max(1, parseInt(sub.duration_months_subs, 10) || 1);
+    const agreedPrice = Math.round(Number(sub.agreed_price_subs) || 0);
+    let amountPaid = Math.round(Number(sub.amount_paid_subs) || 0);
+
+    // Correction validée des fautes de frappe (ex. Moh : 4508 -> 4500 FCFA)
+    if (agreedPrice > 0 && amountPaid > agreedPrice) {
+      overpaidFixes.push({ id: sub.id_subs, before: amountPaid, after: agreedPrice });
+      amountPaid = agreedPrice;
+    }
+
+    let status = VALID_SUB_STATUSES.has(sub.status_subs) ? sub.status_subs : 'ACTIVE';
+    if (status === 'ACTIVE' && endDate < startOfTodayUTC) {
+      status = 'EXPIRED';
+    }
+    if (status === 'ACTIVE') activeSubsCount += 1;
+    else expiredSubsCount += 1;
+
+    let paymentStatus = 'PENDING';
+    if (amountPaid >= agreedPrice && agreedPrice > 0) paymentStatus = 'PAID';
+    else if (amountPaid > 0) paymentStatus = 'PARTIAL';
+
+    totalRevenue += amountPaid;
+
+    const prepared = {
+      id: sub.id_subs,
+      accountId,
+      client_id: sub.id_clt,
+      profile_id: sub.id_profil,
+      duration_value: durationValue,
+      duration_unit: 'MONTHS',
+      agreed_price: agreedPrice,
+      amount_paid: amountPaid,
+      start_date: startDate,
+      end_date: endDate,
+      status,
+      payment_status: paymentStatus,
+      payment_method: paymentMethod,
+    };
+
+    if (!subsByAccountId.has(accountId)) subsByAccountId.set(accountId, []);
+    subsByAccountId.get(accountId).push(prepared);
+
+    return prepared;
+  });
+
+  // 3. Préparation des comptes, profils et cycles Option B
+  const platformCounters = {};
+  const tempPlatformCounters = {};
+  const accountStatusCounts = { ACTIVE: 0, PAUSED: 0, EXPIRED: 0 };
+  let totalAccountPaymentsCount = 0;
+  let totalAccountPaymentsCost = 0;
+  let cleanedProfilesCount = 0;
+
+  const preparedAccounts = backup.accounts.map((acct) => {
+    const platformKey = resolvePlatformKey(acct);
+    const cfg = getPlatformConfig(platformKey);
+    const disposable = isDisposableAccount(acct, platformKey);
+
+    let label;
+    if (disposable && platformKey === 'NETFLIX') {
+      tempPlatformCounters[platformKey] = (tempPlatformCounters[platformKey] || 0) + 1;
+      label = `${cfg.name} Temp #${tempPlatformCounters[platformKey]}`;
+    } else {
+      platformCounters[platformKey] = (platformCounters[platformKey] || 0) + 1;
+      label = `${cfg.name} #${platformCounters[platformKey]}`;
+    }
+
+    const startDate = parseDateSafe(acct.start_date_acct, `start_date_acct (${acct.id_acct})`);
+    const defaultCost = Math.round(Number(acct.purchase_price_acct) || 0);
+    const cardLabel = acct.visa_acct ? `Visa **** ${String(acct.visa_acct).trim()}` : null;
+
+    const accountSubs = subsByAccountId.get(acct.id_acct) || [];
+    const hasActiveSubs = accountSubs.some((s) => s.status === 'ACTIVE');
+    const maxSubEndDate = accountSubs.reduce(
+      (max, s) => (!max || s.end_date > max ? s.end_date : max),
+      null
+    );
+
+    let status;
+    let pausedAt = null;
+    let nextRenewalDate = null;
+
+    if (hasActiveSubs) {
+      status = 'ACTIVE';
+      nextRenewalDate = computeNextRenewalDate(startDate, startOfTodayUTC);
+    } else if (disposable) {
+      status = 'EXPIRED';
+    } else {
+      status = 'PAUSED';
+      pausedAt = maxSubEndDate || startDate;
+    }
+    accountStatusCounts[status] += 1;
+
+    const cycles =
+      defaultCost > 0
+        ? buildAccountPaymentCycles({
+            startDate,
+            maxSubEndDate,
+            hasActiveSubs,
+            referenceDate: startOfTodayUTC,
+          })
+        : [];
+
+    totalAccountPaymentsCount += cycles.length;
+    totalAccountPaymentsCost += cycles.length * defaultCost;
+
+    const profiles = (Array.isArray(acct.Profiles) ? acct.Profiles : []).map((prof) => {
+      const rawProfName = String(prof.name_profil || '');
+      const cleanName = cleanProfileName(rawProfName);
+      if (cleanName !== rawProfName) cleanedProfilesCount += 1;
+      return {
+        id: prof.id_profil,
+        name: cleanName,
+        pin_code: prof.pin_code_profil ? String(prof.pin_code_profil).trim() : null,
+        max_slots: cfg.default_slots_per_profile,
+      };
+    });
+
+    return {
+      id: acct.id_acct,
+      platformKey,
+      serviceConfig: cfg,
+      label,
+      email: String(acct.email_acct || '').trim(),
+      password_raw: acct.password_acct,
+      gmail_password_raw: acct.mdp_gmail_acct || null,
+      cardLabel,
+      default_cost: defaultCost,
+      billing_day: startDate.getUTCDate(),
+      next_renewal_date: nextRenewalDate,
+      status,
+      paused_at: pausedAt,
+      created_at: startDate,
+      payment_method_label: cardLabel || 'Orange Money',
+      cycles,
+      profiles,
+    };
+  });
+
+  // 4. Préparation des dépenses annexes
+  let totalExpenses = 0;
+  const preparedExpenses = backup.expenses.map((exp) => {
+    const amount = Math.round(Number(exp.amount_exp) || 0);
+    totalExpenses += amount;
+    return {
+      id: exp.id_exp,
+      category: VALID_EXPENSE_CATEGORIES.has(exp.category_exp) ? exp.category_exp : 'OTHER',
+      amount,
+      date: parseDateSafe(exp.date_exp, `date_exp (${exp.id_exp})`),
+      description: exp.description_exp ? cleanText(exp.description_exp) : null,
+    };
+  });
+
+  return {
+    preparedClients,
+    preparedAccounts,
+    preparedSubscriptions,
+    preparedExpenses,
+    stats: {
+      totalProfiles,
+      cleanedProfilesCount,
+      phoneStats,
+      activeSubsCount,
+      expiredSubsCount,
+      overpaidFixes,
+      accountStatusCounts,
+      totalRevenue,
+      totalAccountPaymentsCount,
+      totalAccountPaymentsCost,
+      totalExpenses,
+      netProfit: totalRevenue - totalAccountPaymentsCost - totalExpenses,
+    },
+  };
 }
 
 // ----------------------------------------------------------------------------
@@ -315,98 +581,59 @@ async function resolveTargetUser({ targetEmail, targetUsername, dryRun }) {
 // ----------------------------------------------------------------------------
 
 async function main() {
-  const { filePath, dryRun, paymentMethod, targetEmail, targetUsername } = parseArgs(process.argv);
+  const { filePath, dryRun, paymentMethod, targetEmail } = parseArgs(process.argv);
 
   if (!fs.existsSync(filePath)) {
     throw new Error(`Fichier introuvable : ${filePath}`);
   }
 
-  // Vérification immédiate de la clé de chiffrement avant toute opération
+  // Vérification immédiate de la clé AES-256-GCM avant toute opération
   encrypt('healthcheck');
 
-  const raw = fs.readFileSync(filePath, 'utf-8');
-  const backup = JSON.parse(raw);
-
+  const backup = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
   for (const key of ['clients', 'accounts', 'expenses', 'subscriptions']) {
     if (!Array.isArray(backup[key])) {
       throw new Error(`Structure JSON invalide : tableau "${key}" manquant.`);
     }
   }
 
-  // Indexation en mémoire pour valider l'intégrité référentielle avant d'écrire
-  const clientIds = new Set(backup.clients.map((c) => c.id_clt));
-  const profileToPlatform = new Map();
-  let totalProfiles = 0;
-
-  for (const acct of backup.accounts) {
-    if (!acct.password_acct) {
-      throw new Error(`Compte ${acct.id_acct} sans password_acct (champ obligatoire en V2).`);
-    }
-    const profiles = Array.isArray(acct.Profiles) ? acct.Profiles : [];
-    totalProfiles += profiles.length;
-    for (const prof of profiles) {
-      profileToPlatform.set(prof.id_profil, acct.platform_acct);
-    }
-  }
-
-  // Statistiques de contrôle
   const now = new Date();
-  const startOfTodayUTC = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-
-  let activeSubsCount = 0;
-  let expiredSubsCount = 0;
-  let totalCashCollected = 0;
-  let overpaidSubs = 0;
-
-  for (const sub of backup.subscriptions) {
-    if (!clientIds.has(sub.id_clt)) {
-      throw new Error(`Abonnement ${sub.id_subs} référence un client inconnu : ${sub.id_clt}`);
-    }
-    if (!profileToPlatform.has(sub.id_profil)) {
-      throw new Error(`Abonnement ${sub.id_subs} référence un profil inconnu : ${sub.id_profil}`);
-    }
-    const endDate = parseDateSafe(sub.end_date_subs, `end_date_subs (${sub.id_subs})`);
-    const agreed = Math.round(Number(sub.agreed_price_subs) || 0);
-    const paid = Math.round(Number(sub.amount_paid_subs) || 0);
-    totalCashCollected += paid;
-    if (paid > agreed) overpaidSubs += 1;
-
-    if (sub.status_subs === 'ACTIVE' && endDate < startOfTodayUTC) {
-      expiredSubsCount += 1;
-    } else if (sub.status_subs === 'ACTIVE') {
-      activeSubsCount += 1;
-    }
-  }
-
-  const totalAccountInitialCost = backup.accounts.reduce(
-    (sum, a) => sum + Math.round(Number(a.purchase_price_acct) || 0),
-    0
-  );
-  const totalExpenses = backup.expenses.reduce(
-    (sum, e) => sum + Math.round(Number(e.amount_exp) || 0),
-    0
+  const startOfTodayUTC = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate())
   );
 
-  console.log('\n=== RÉSUMÉ DE LA SAUVEGARDE V1 ===');
+  const plan = buildImportPlan(backup, { paymentMethod, startOfTodayUTC });
+  const { stats } = plan;
+
+  console.log('\n================ PLAN D\'IMPORT NERO COMPTA (V1 -> V2) ================');
   console.log(`Mode                  : ${dryRun ? 'DRY-RUN (aucune écriture)' : 'IMPORT RÉEL'}`);
-  console.log(`Compte cible          : ${targetUsername} <${targetEmail}>`);
-  console.log(`Clients               : ${backup.clients.length}`);
-  console.log(`Comptes fournisseurs  : ${backup.accounts.length} (coût initial : ${totalAccountInitialCost} FCFA)`);
-  console.log(`Profils / Écrans      : ${totalProfiles}`);
-  console.log(`Abonnements           : ${backup.subscriptions.length} (${activeSubsCount} actifs, ${expiredSubsCount} reclassés EXPIRED)`);
-  console.log(`Paiements clients     : ${totalCashCollected} FCFA (méthode par défaut : ${paymentMethod})`);
-  console.log(`Dépenses annexes      : ${backup.expenses.length} (${totalExpenses} FCFA)`);
-  if (overpaidSubs > 0) {
-    console.log(`Note                  : ${overpaidSubs} abonnement(s) avec montant payé > prix convenu (conservé tel quel).`);
+  console.log(`Compte cible          : ${targetEmail}`);
+  console.log(`Services détectés     : ${[...new Set(plan.preparedAccounts.map((a) => a.serviceConfig.name))].join(', ')}`);
+  console.log(`Clients               : ${plan.preparedClients.length} (+237 ajouté: ${stats.phoneStats.addedPrefix}, 6 manquant corrigé: ${stats.phoneStats.addedSix}, noms nettoyés: ${stats.phoneStats.trimmedNames})`);
+  console.log(`Comptes fournisseurs  : ${plan.preparedAccounts.length} (ACTIVE: ${stats.accountStatusCounts.ACTIVE}, PAUSED: ${stats.accountStatusCounts.PAUSED}, EXPIRED: ${stats.accountStatusCounts.EXPIRED})`);
+  console.log(`Profils / Écrans      : ${stats.totalProfiles} (noms normalisés: ${stats.cleanedProfilesCount})`);
+  console.log(`Abonnements           : ${plan.preparedSubscriptions.length} (${stats.activeSubsCount} ACTIVE, ${stats.expiredSubsCount} EXPIRED)`);
+  console.log(`Paiements clients     : ${stats.totalRevenue.toLocaleString('fr-FR')} FCFA (méthode: ${paymentMethod})`);
+  if (stats.overpaidFixes.length > 0) {
+    console.log(`Corrections surpaiem. : ${stats.overpaidFixes.map((f) => `${f.before} -> ${f.after} FCFA`).join(', ')}`);
   }
-  console.log('==================================\n');
+  console.log(`Coûts comptes (Opt B) : ${stats.totalAccountPaymentsCount} cycles = ${stats.totalAccountPaymentsCost.toLocaleString('fr-FR')} FCFA`);
+  console.log(`Dépenses annexes      : ${plan.preparedExpenses.length} = ${stats.totalExpenses.toLocaleString('fr-FR')} FCFA`);
+  console.log(`Bénéfice net estimé   : ${stats.netProfit.toLocaleString('fr-FR')} FCFA`);
+  console.log('----------------------------------------------------------------------');
+  for (const a of plan.preparedAccounts) {
+    console.log(
+      `  • ${a.label.padEnd(16)} | ${a.status.padEnd(7)} | ${a.email.padEnd(28)} | ${String(a.cycles.length).padStart(2)} cycles (${(a.cycles.length * a.default_cost).toLocaleString('fr-FR').padStart(7)} FCFA) | ${a.payment_method_label}`
+    );
+  }
+  console.log('======================================================================\n');
 
-  const user = await resolveTargetUser({ targetEmail, targetUsername, dryRun });
+  const user = await resolveTargetUser({ targetEmail, dryRun });
 
   if (dryRun) {
     if (user) {
       await assertNoOwnershipConflicts(user.id, backup);
-      console.log('[DRY-RUN] Aucun conflit de propriété détecté. Prêt pour import réel.');
+      console.log('[DRY-RUN] Compte trouvé et aucun conflit multi-tenant. Prêt pour l\'import réel.');
     }
     return;
   }
@@ -424,8 +651,8 @@ async function main() {
     console.log(`+ ${DEFAULT_TEMPLATES.length} modèles WhatsApp par défaut créés.`);
   }
 
-  // 2. Services (Netflix, Prime Video, Crunchyroll...)
-  const uniquePlatforms = [...new Set(backup.accounts.map((a) => String(a.platform_acct || 'OTHER').toUpperCase()))];
+  // 2. Services (Netflix, Prime Video, Crunchyroll, Spotify)
+  const uniquePlatforms = [...new Set(plan.preparedAccounts.map((a) => a.platformKey))];
   const serviceByPlatform = new Map();
 
   for (const platformKey of uniquePlatforms) {
@@ -453,183 +680,156 @@ async function main() {
   console.log(`+ ${serviceByPlatform.size} service(s) prêts : ${[...serviceByPlatform.values()].map((s) => s.name).join(', ')}.`);
 
   // 3. Clients (par lots de 20)
-  await runInChunks(backup.clients, 20, (clt) => {
-    const createdAt = clt.created_date_clt ? parseDateSafe(clt.created_date_clt, 'created_date_clt') : new Date();
+  await runInChunks(plan.preparedClients, 20, (clt) => {
     const data = {
       user_id: user.id,
-      name: String(clt.name_clt || 'Client sans nom').trim(),
-      whatsapp_number: String(clt.whatsapp_number_clt || '').trim(),
-      note: clt.note_clt ? String(clt.note_clt).trim() : null,
+      name: clt.name,
+      whatsapp_number: clt.whatsapp_number,
+      note: clt.note,
       deleted_at: null,
     };
     return prisma.client.upsert({
-      where: { id: clt.id_clt },
+      where: { id: clt.id },
       update: data,
-      create: { id: clt.id_clt, ...data, created_at: createdAt },
+      create: { id: clt.id, ...data, created_at: clt.created_at },
     });
   });
-  console.log(`+ ${backup.clients.length} clients importés/mis à jour.`);
+  console.log(`+ ${plan.preparedClients.length} clients importés.`);
 
-  // 4. Comptes fournisseurs + Profils + Paiement initial fournisseur (AccountPayment)
-  const platformCounters = {};
+  // 4. Comptes + Profils + Paiements fournisseurs (Option B)
   const profileToServiceId = new Map();
 
-  for (const acct of backup.accounts) {
-    const platformKey = String(acct.platform_acct || 'OTHER').toUpperCase();
-    const service = serviceByPlatform.get(platformKey);
-    platformCounters[platformKey] = (platformCounters[platformKey] || 0) + 1;
-
-    const startDate = parseDateSafe(acct.start_date_acct, `start_date_acct (${acct.id_acct})`);
-    const defaultCost = Math.round(Number(acct.purchase_price_acct) || 0);
-    const status = VALID_ACCOUNT_STATUSES.has(acct.status_acct) ? acct.status_acct : 'ACTIVE';
-    const cardLabel = acct.visa_acct ? `Visa **** ${String(acct.visa_acct).trim()}` : null;
-    const label = `${service.name} #${platformCounters[platformKey]}`;
+  for (const acct of plan.preparedAccounts) {
+    const service = serviceByPlatform.get(acct.platformKey);
 
     const accountData = {
       user_id: user.id,
       service_id: service.id,
-      label,
-      email: String(acct.email_acct || '').trim(),
-      password_encrypted: encrypt(acct.password_acct),
-      gmail_password_encrypted: encrypt(acct.mdp_gmail_acct),
-      card_info_encrypted: encrypt(cardLabel),
-      default_cost: defaultCost,
-      billing_day: startDate.getUTCDate(),
-      next_renewal_date: computeNextRenewalDate(startDate, startOfTodayUTC),
-      status,
+      label: acct.label,
+      email: acct.email,
+      password_encrypted: encrypt(acct.password_raw),
+      gmail_password_encrypted: encrypt(acct.gmail_password_raw),
+      card_info_encrypted: encrypt(acct.cardLabel),
+      default_cost: acct.default_cost,
+      billing_day: acct.billing_day,
+      next_renewal_date: acct.next_renewal_date,
+      status: acct.status,
+      paused_at: acct.paused_at,
       deleted_at: null,
     };
 
     await prisma.account.upsert({
-      where: { id: acct.id_acct },
+      where: { id: acct.id },
       update: accountData,
-      create: { id: acct.id_acct, ...accountData, created_at: startDate },
+      create: { id: acct.id, ...accountData, created_at: acct.created_at },
     });
 
-    // Paiement initial du compte (pour que les coûts fournisseurs V2 reflètent au moins l'achat initial)
-    if (defaultCost > 0) {
-      const accountPaymentId = deterministicUuid(`v1_account_initial_payment:${acct.id_acct}`);
+    await runInChunks(acct.cycles, 10, (cycle) => {
+      const accountPaymentId = deterministicUuid(`v1_account_payment:${acct.id}:cycle_${cycle.index}`);
       const apData = {
         user_id: user.id,
-        account_id: acct.id_acct,
-        amount: defaultCost,
-        paid_at: startDate,
-        period_start: startDate,
-        period_end: addMonthsUTC(startDate, 1),
-        payment_method: cardLabel || 'Import V1',
-        note: 'Achat initial importé depuis sauvegarde V1',
+        account_id: acct.id,
+        amount: acct.default_cost,
+        paid_at: cycle.periodStart,
+        period_start: cycle.periodStart,
+        period_end: cycle.periodEnd,
+        payment_method: acct.payment_method_label,
+        note:
+          cycle.index === 0
+            ? 'Achat initial importé depuis sauvegarde V1'
+            : `Renouvellement mensuel #${cycle.index + 1} reconstitué (import V1)`,
         deleted_at: null,
       };
-      await prisma.accountPayment.upsert({
+      return prisma.accountPayment.upsert({
         where: { id: accountPaymentId },
         update: apData,
-        create: { id: accountPaymentId, ...apData, created_at: startDate },
+        create: { id: accountPaymentId, ...apData, created_at: cycle.periodStart },
       });
-    }
+    });
 
-    // Profils rattachés
-    const profiles = Array.isArray(acct.Profiles) ? acct.Profiles : [];
-    await runInChunks(profiles, 20, (prof) => {
-      profileToServiceId.set(prof.id_profil, service.id);
+    await runInChunks(acct.profiles, 20, (prof) => {
+      profileToServiceId.set(prof.id, service.id);
       const profData = {
-        account_id: acct.id_acct,
-        name: String(prof.name_profil || 'Profil').trim(),
-        pin_code: prof.pin_code_profil ? String(prof.pin_code_profil).trim() : null,
-        max_slots: service.default_slots_per_profile || 2,
+        account_id: acct.id,
+        name: prof.name,
+        pin_code: prof.pin_code,
+        max_slots: prof.max_slots,
         deleted_at: null,
       };
       return prisma.profile.upsert({
-        where: { id: prof.id_profil },
+        where: { id: prof.id },
         update: profData,
-        create: { id: prof.id_profil, ...profData, created_at: startDate },
+        create: { id: prof.id, ...profData, created_at: acct.created_at },
       });
     });
   }
-  console.log(`+ ${backup.accounts.length} comptes, ${totalProfiles} profils et paiements initiaux importés.`);
+  console.log(
+    `+ ${plan.preparedAccounts.length} comptes, ${stats.totalProfiles} profils et ${stats.totalAccountPaymentsCount} paiements fournisseurs importés.`
+  );
 
-  // 5. Abonnements + Paiements clients (Payment) par lots de 20
-  await runInChunks(backup.subscriptions, 20, async (sub) => {
-    const startDate = parseDateSafe(sub.start_date_subs, `start_date_subs (${sub.id_subs})`);
-    const endDate = parseDateSafe(sub.end_date_subs, `end_date_subs (${sub.id_subs})`);
-    const serviceId = profileToServiceId.get(sub.id_profil);
-    const durationValue = Math.max(1, parseInt(sub.duration_months_subs, 10) || 1);
-    const agreedPrice = Math.round(Number(sub.agreed_price_subs) || 0);
-    const amountPaid = Math.round(Number(sub.amount_paid_subs) || 0);
-
-    let status = VALID_SUB_STATUSES.has(sub.status_subs) ? sub.status_subs : 'ACTIVE';
-    if (status === 'ACTIVE' && endDate < startOfTodayUTC) {
-      status = 'EXPIRED';
-    }
-
-    let paymentStatus = 'PENDING';
-    if (amountPaid >= agreedPrice && agreedPrice > 0) {
-      paymentStatus = 'PAID';
-    } else if (amountPaid > 0) {
-      paymentStatus = 'PARTIAL';
-    }
-
+  // 5. Abonnements + Paiements clients (par lots de 20)
+  await runInChunks(plan.preparedSubscriptions, 20, async (sub) => {
+    const serviceId = profileToServiceId.get(sub.profile_id);
     const subData = {
       user_id: user.id,
-      client_id: sub.id_clt,
+      client_id: sub.client_id,
       service_id: serviceId,
-      profile_id: sub.id_profil,
-      duration_value: durationValue,
-      duration_unit: 'MONTHS',
-      agreed_price: agreedPrice,
-      amount_paid: amountPaid,
-      start_date: startDate,
-      end_date: endDate,
-      status,
-      payment_status: paymentStatus,
-      delivered_at: startDate,
+      profile_id: sub.profile_id,
+      duration_value: sub.duration_value,
+      duration_unit: sub.duration_unit,
+      agreed_price: sub.agreed_price,
+      amount_paid: sub.amount_paid,
+      start_date: sub.start_date,
+      end_date: sub.end_date,
+      status: sub.status,
+      payment_status: sub.payment_status,
+      delivered_at: sub.start_date,
       deleted_at: null,
     };
 
     await prisma.subscription.upsert({
-      where: { id: sub.id_subs },
+      where: { id: sub.id },
       update: subData,
-      create: { id: sub.id_subs, ...subData, created_at: startDate },
+      create: { id: sub.id, ...subData, created_at: sub.start_date },
     });
 
-    if (amountPaid > 0) {
-      const paymentId = deterministicUuid(`v1_subscription_payment:${sub.id_subs}`);
+    if (sub.amount_paid > 0) {
+      const paymentId = deterministicUuid(`v1_subscription_payment:${sub.id}`);
       const payData = {
         user_id: user.id,
-        subscription_id: sub.id_subs,
-        amount: amountPaid,
-        method: paymentMethod,
-        paid_at: startDate,
+        subscription_id: sub.id,
+        amount: sub.amount_paid,
+        method: sub.payment_method,
+        paid_at: sub.start_date,
         note: 'Encaissement historique importé depuis sauvegarde V1',
         deleted_at: null,
       };
       await prisma.payment.upsert({
         where: { id: paymentId },
         update: payData,
-        create: { id: paymentId, ...payData, created_at: startDate },
+        create: { id: paymentId, ...payData, created_at: sub.start_date },
       });
     }
   });
-  console.log(`+ ${backup.subscriptions.length} abonnements et paiements clients importés.`);
+  console.log(`+ ${plan.preparedSubscriptions.length} abonnements et paiements clients importés.`);
 
-  // 6. Dépenses annexes (Expense)
-  await runInChunks(backup.expenses, 20, (exp) => {
-    const expDate = parseDateSafe(exp.date_exp, `date_exp (${exp.id_exp})`);
-    const category = VALID_EXPENSE_CATEGORIES.has(exp.category_exp) ? exp.category_exp : 'OTHER';
+  // 6. Dépenses annexes
+  await runInChunks(plan.preparedExpenses, 20, (exp) => {
     const expData = {
       user_id: user.id,
-      category,
-      amount: Math.round(Number(exp.amount_exp) || 0),
-      date: expDate,
-      description: exp.description_exp ? String(exp.description_exp).trim() : null,
+      category: exp.category,
+      amount: exp.amount,
+      date: exp.date,
+      description: exp.description,
       deleted_at: null,
     };
     return prisma.expense.upsert({
-      where: { id: exp.id_exp },
+      where: { id: exp.id },
       update: expData,
-      create: { id: exp.id_exp, ...expData, created_at: expDate },
+      create: { id: exp.id, ...expData, created_at: exp.date },
     });
   });
-  console.log(`+ ${backup.expenses.length} dépenses annexes importées.`);
+  console.log(`+ ${plan.preparedExpenses.length} dépenses annexes importées.`);
 
   // 7. Trace dans le journal d'audit
   await prisma.activityLog.create({
@@ -640,11 +840,13 @@ async function main() {
       action: 'IMPORT_V1_BACKUP',
       details: {
         file: path.basename(filePath),
-        clients: backup.clients.length,
-        accounts: backup.accounts.length,
-        profiles: totalProfiles,
-        subscriptions: backup.subscriptions.length,
-        expenses: backup.expenses.length,
+        clients: plan.preparedClients.length,
+        accounts: plan.preparedAccounts.length,
+        accountPayments: stats.totalAccountPaymentsCount,
+        profiles: stats.totalProfiles,
+        subscriptions: plan.preparedSubscriptions.length,
+        expenses: plan.preparedExpenses.length,
+        paymentMethod,
       },
     },
   });
