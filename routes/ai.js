@@ -1,6 +1,6 @@
 // ============================================================================
 // backend/routes/ai.js
-// Rôle : Cerveau de l'Agent IA Copilote de Nero Compta V2.
+// Rôle : Cerveau de l'Agent IA Copilote de Nero Compta.
 //        1. buildExactBusinessSnapshot() : calcule 100 % des chiffres exacts
 //           en SQL/Prisma SANS JAMAIS charger aucun secret chiffré.
 //        2. GET  /api/ai/briefing : génère (ou lit depuis le cache AiBriefing)
@@ -247,7 +247,7 @@ function buildFallbackBriefing(snapshot) {
 
 // Carte exacte de l'application connue par le copilote pour guider l'utilisateur
 const APP_NAVIGATION_MAP = `
-Carte des écrans de Nero Compta V2 :
+Carte des écrans de Nero Compta :
 - /app : Tableau de bord (KPIs financiers, évolution mensuelle, urgences 7j, rentabilité par service et compte)
 - /app/ventes : Ventes & Clients (Vente Express, abonnements streaming & services directs, livraison WhatsApp 1-clic, renouvellement 1-clic, fiches clients LTV)
 - /app/ventes?tab=unpaid : Vue dédiée "À encaisser" (impayés PARTIAL/PENDING)
@@ -309,18 +309,7 @@ ${APP_NAVIGATION_MAP}`;
     if (!summaryMarkdown) {
       summaryMarkdown = buildFallbackBriefing(snapshot);
     }
-
-    // 3. Sauvegarde en cache (sauf en Mode Démo lecture seule)
-    if (req.user.role === 'DEMO') {
-      return res.json({
-        cached: false,
-        briefing: {
-          date: todayDate,
-          summary_markdown: summaryMarkdown,
-          metrics_snapshot: snapshot,
-        },
-      });
-    }
+    // 3. Sauvegarde en cache quotidien
 
     const saved = await prisma.aiBriefing.upsert({
       where: { user_id_date: { user_id: userId, date: todayDate } },

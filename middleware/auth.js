@@ -51,21 +51,3 @@ export const verifyToken = (req, res, next) => {
     return res.status(401).json({ error: "Session expirée ou jeton invalide." });
   }
 };
-
-/**
- * Middleware de protection du Mode Démo (Portfolio).
- * Autorise toutes les lectures (GET), mais bloque toute écriture (POST, PUT,
- * PATCH, DELETE) si l'utilisateur connecté possède le rôle 'DEMO'.
- */
-export const blockDemoWrites = (req, res, next) => {
-  const writeMethods = ['POST', 'PUT', 'PATCH', 'DELETE'];
-
-  if (req.user?.role === 'DEMO' && writeMethods.includes(req.method)) {
-    return res.status(403).json({
-      error: "Mode Démo : les modifications sont désactivées dans l'aperçu portfolio.",
-      code: 'DEMO_READ_ONLY',
-    });
-  }
-
-  next();
-};

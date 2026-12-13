@@ -11,7 +11,7 @@ import express from 'express';
 import cors from 'cors';
 import { rateLimit } from 'express-rate-limit';
 
-import { verifyToken, blockDemoWrites } from './middleware/auth.js';
+import { verifyToken } from './middleware/auth.js';
 
 // Importation de tous les modules de routes V2
 import aiRoutes from './routes/ai.js';
@@ -85,7 +85,7 @@ app.use('/api/alertes-telegram', telegramAlertsRoutes);
 // ----------------------------------------------------------------------------
 // 2. ROUTES PROTÉGÉES (JWT obligatoire + blocage des écritures en mode DEMO)
 // ----------------------------------------------------------------------------
-const protectedMiddlewares = [verifyToken, blockDemoWrites];
+const protectedMiddlewares = [verifyToken];
 
 app.use('/api/ai', verifyToken, aiLimiter, aiRoutes);
 app.use('/api/services', ...protectedMiddlewares, servicesRoutes);

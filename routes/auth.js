@@ -55,7 +55,7 @@ function signAuthToken(user) {
       role: user.role,
     },
     secret,
-    { expiresIn: user.role === 'DEMO' ? '24h' : '7d' }
+    { expiresIn: '7d' }
   );
 }
 
@@ -339,7 +339,7 @@ router.post('/forgot-password', async (req, res) => {
 
     // Sécurité anti-énumération : on ne révèle jamais si l'email existe en base.
     // On n'envoie le code que si le compte existe et n'est pas le compte vitrine DEMO.
-    if (user && user.role !== 'DEMO') {
+    if (user) {
       const otpCode = generateOtpCode();
       await prisma.user.update({
         where: { id: user.id },
@@ -381,7 +381,7 @@ router.post('/reset-password', async (req, res) => {
     const normalizedEmail = email.trim().toLowerCase();
     const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
 
-    if (!user || user.role === 'DEMO' || !user.email_otp_hash || !user.email_otp_expires_at) {
+    if (!user || !user.email_otp_hash || !user.email_otp_expires_at) {
       return res.status(400).json({ error: "Code invalide ou expiré." });
     }
 
@@ -613,24 +613,6 @@ router.post('/onboarding', verifyToken, async (req, res) => {
   } catch (error) {
     console.error('[POST /auth/onboarding] Erreur :', error);
     res.status(500).json({ error: "Erreur lors de la configuration du profil." });
-  }
-});
-
-// ============================================================================
-// 7. CONNEXION 1-CLIC MODE DÉMO PORTFOLIO
-// ============================================================================
-router.post('/demo', async (req, res) => {
-  try {
-    const demoUser = await prisma.user.findFirst({ where: { role: 'DEMO' } });
-    if (!demoUser) {
-      return res.status(404).json({ error: "Le mode démo n'est pas initialisé." });
-    }
-
-    const token = signAuthToken(demoUser);
-    res.json({ token, user: formatPublicUser(demoUser) });
-  } catch (error) {
-    console.error('[POST /auth/demo] Erreur :', error);
-    res.status(500).json({ error: "Impossible d'ouvrir la session démo." });
   }
 });
 
