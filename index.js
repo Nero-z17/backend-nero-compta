@@ -70,11 +70,11 @@ const aiLimiter = rateLimit({
 // 1. ROUTES PUBLIQUES
 // ----------------------------------------------------------------------------
 app.get('/', (req, res) => {
-  res.send('Serveur Nero Compta V2 en ligne.');
+  res.send('Serveur Nero Compta en ligne.');
 });
 
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', app: 'Nero Compta V2', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', app: 'Nero Compta', timestamp: new Date().toISOString() });
 });
 
 app.use('/api/auth', authLimiter, authRoutes);
@@ -101,5 +101,5 @@ app.use('/api/settings', ...protectedMiddlewares, settingsRoutes);
 // ----------------------------------------------------------------------------
 const PORT = process.env.PORT || 5001;
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Nero Compta V2 API demarree sur http://localhost:${PORT}`);
+  console.log(`Nero Compta API demarree sur http://localhost:${PORT}`);
 });

@@ -248,7 +248,7 @@ function buildFallbackBriefing(snapshot) {
 // Carte exacte de l'application connue par le copilote pour guider l'utilisateur
 const APP_NAVIGATION_MAP = `
 Carte des écrans de Nero Compta V2 :
-- /app : Cockpit (KPIs financiers, évolution mensuelle, urgences 7j, rentabilité par service et compte)
+- /app : Tableau de bord (KPIs financiers, évolution mensuelle, urgences 7j, rentabilité par service et compte)
 - /app/ventes : Ventes & Clients (Vente Express, abonnements streaming & services directs, livraison WhatsApp 1-clic, renouvellement 1-clic, fiches clients LTV)
 - /app/ventes?tab=unpaid : Vue dédiée "À encaisser" (impayés PARTIAL/PENDING)
 - /app/inventaire : Services dynamiques (ACCOUNT_BASED ou DIRECT), grilles tarifaires, coffre-fort AES-256, Pause/Reprise, profils et Swap rapide de clients
