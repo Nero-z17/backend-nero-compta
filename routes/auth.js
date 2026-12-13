@@ -421,10 +421,10 @@ router.post('/reset-password', async (req, res) => {
 // ============================================================================
 router.post('/google', async (req, res) => {
   try {
-    const { credential } = req.body;
+    const { credential, access_token } = req.body;
 
-    if (!credential) {
-      return res.status(400).json({ error: "Jeton Google manquant." });
+    if (!credential && !access_token) {
+      return res.status(400).json({ error: 'Jeton Google manquant.' });
     }
 
     if (!process.env.GOOGLE_CLIENT_ID) {
@@ -433,19 +433,46 @@ router.post('/google', async (req, res) => {
       });
     }
 
-    // Vérification cryptographique officielle du token auprès des serveurs Google
-    const ticket = await googleClient.verifyIdToken({
-      idToken: credential,
-      audience: process.env.GOOGLE_CLIENT_ID,
-    });
+    let googleId;
+    let email;
+    let avatarUrl = null;
+    let isEmailVerified = false;
 
-    const payload = ticket.getPayload();
-    const googleId = payload.sub;
-    const email = payload.email?.toLowerCase();
-    const avatarUrl = payload.picture || null;
+    if (credential) {
+      // Flux ID Token classique (rétrocompatibilité)
+      const ticket = await googleClient.verifyIdToken({
+        idToken: credential,
+        audience: process.env.GOOGLE_CLIENT_ID,
+      });
+      const payload = ticket.getPayload();
+      googleId = payload.sub;
+      email = payload.email?.toLowerCase();
+      avatarUrl = payload.picture || null;
+      isEmailVerified = Boolean(payload.email_verified);
+    } else {
+      // Flux useGoogleLogin (bouton neutre sans pré-affichage du compte)
+      // 1. Vérification stricte que le token a bien été émis pour NOTRE Client ID
+      const tokenInfo = await googleClient.getTokenInfo(access_token);
+      if (tokenInfo.aud !== process.env.GOOGLE_CLIENT_ID) {
+        return res.status(401).json({ error: 'Jeton Google non autorisé pour cette application.' });
+      }
 
-    if (!email || !payload.email_verified) {
-      return res.status(400).json({ error: "Compte Google sans adresse email vérifiée." });
+      // 2. Récupération officielle du profil vérifié auprès de Google
+      const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${access_token}` },
+      });
+      if (!userInfoRes.ok) {
+        return res.status(401).json({ error: 'Impossible de vérifier le compte Google.' });
+      }
+      const profile = await userInfoRes.json();
+      googleId = profile.sub;
+      email = profile.email?.toLowerCase();
+      avatarUrl = profile.picture || null;
+      isEmailVerified = Boolean(profile.email_verified);
+    }
+
+    if (!email || !isEmailVerified) {
+      return res.status(400).json({ error: 'Compte Google sans adresse email vérifiée.' });
     }
 
     // Recherche par google_id OU par email existant
