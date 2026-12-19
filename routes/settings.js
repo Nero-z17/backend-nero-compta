@@ -8,9 +8,11 @@
 // ============================================================================
 
 import express from 'express';
+import crypto from 'crypto';
 import prisma from '../db.js';
 import { encrypt, decrypt } from '../utils/crypto.js';
 import { logActivity } from '../utils/activityLogger.js';
+import { sendVerificationOtpEmail } from '../utils/mailer.js';
 
 const router = express.Router();
 
@@ -24,6 +26,23 @@ const VALID_TEMPLATE_TYPES = ['DELIVERY', 'REMINDER', 'EXPIRED', 'UNPAID', 'SWAP
  * GET /api/settings/profile
  * Renvoie les préférences de l'utilisateur (sans jamais exposer le token Telegram en clair).
  */
+const MAX_AVATAR_DATA_URL_LENGTH = 150000; // ~110 Ko max (avatar 160x160 compressé)
+
+function validateAvatarUrl(raw) {
+  if (raw === null || raw === '') return { ok: true, value: null };
+  const str = String(raw).trim();
+  if (/^https:\/\//i.test(str) && str.length <= 500) {
+    return { ok: true, value: str };
+  }
+  if (/^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/i.test(str)) {
+    if (str.length > MAX_AVATAR_DATA_URL_LENGTH) {
+      return { ok: false, error: "L'image est trop lourde. Choisissez une photo plus légère." };
+    }
+    return { ok: true, value: str };
+  }
+  return { ok: false, error: "Format d'image invalide (JPEG, PNG ou WebP uniquement)." };
+}
+
 router.get('/profile', async (req, res) => {
   try {
     const user = await prisma.user.findUnique({
@@ -32,7 +51,9 @@ router.get('/profile', async (req, res) => {
         id: true,
         username: true,
         email: true,
+        avatar_url: true,
         role: true,
+        language: true,
         currency: true,
         telegram_chat_id: true,
         telegram_bot_token_encrypted: true,
@@ -46,7 +67,9 @@ router.get('/profile', async (req, res) => {
       id: user.id,
       username: user.username,
       email: user.email,
+      avatar_url: user.avatar_url,
       role: user.role,
+      language: user.language,
       currency: user.currency,
       telegram_chat_id: user.telegram_chat_id,
       // On indique seulement si un token est configuré, sans jamais le renvoyer au navigateur
@@ -61,19 +84,61 @@ router.get('/profile', async (req, res) => {
 
 /**
  * PUT /api/settings/profile
- * Met à jour les préférences (devise, délai d'alerte, config Telegram chiffrée).
+ * Met à jour le profil (pseudo, photo de profil compressée, devise, langue,
+ * délai d'alerte et config Telegram chiffrée AES-256).
  */
 router.put('/profile', async (req, res) => {
   try {
-    const { email, currency, language, telegram_bot_token, telegram_chat_id, alert_days_before } = req.body;
+    const {
+      username,
+      email,
+      avatar_url,
+      currency,
+      language,
+      telegram_bot_token,
+      telegram_chat_id,
+      alert_days_before,
+    } = req.body;
 
     const existing = await prisma.user.findUnique({ where: { id: req.user.id } });
     if (!existing) return res.status(404).json({ error: "Utilisateur introuvable." });
 
+    let nextUsername = existing.username;
+    if (username !== undefined) {
+      const cleaned = String(username || '').trim();
+      if (cleaned.length < 2 || cleaned.length > 40) {
+        return res.status(400).json({ error: "Le nom d'utilisateur doit contenir entre 2 et 40 caractères." });
+      }
+      if (cleaned.toLowerCase() !== String(existing.username || '').toLowerCase()) {
+        const taken = await prisma.user.findFirst({
+          where: {
+            id: { not: req.user.id },
+            username: { equals: cleaned, mode: 'insensitive' },
+          },
+          select: { id: true },
+        });
+        if (taken) {
+          return res.status(409).json({ error: "Ce nom d'utilisateur est déjà utilisé." });
+        }
+      }
+      nextUsername = cleaned;
+    }
+
+    let nextAvatarUrl = existing.avatar_url;
+    if (avatar_url !== undefined) {
+      const check = validateAvatarUrl(avatar_url);
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error });
+      }
+      nextAvatarUrl = check.value;
+    }
+
+    // L'email ne se modifie jamais directement ici : il passe par /email/request-change + OTP
     const updated = await prisma.user.update({
       where: { id: req.user.id },
       data: {
-        email: email !== undefined ? (email ? email.trim() : null) : existing.email,
+        username: nextUsername,
+        avatar_url: nextAvatarUrl,
         currency: currency ? currency.trim() : existing.currency,
         language: language === 'en' ? 'en' : language === 'fr' ? 'fr' : existing.language,
         telegram_chat_id:
@@ -89,7 +154,7 @@ router.put('/profile', async (req, res) => {
             : existing.telegram_bot_token_encrypted,
         alert_days_before:
           alert_days_before !== undefined
-            ? Math.max(1, Math.min(30, parseInt(alert_days_before, 10)))
+            ? Math.max(1, Math.min(30, parseInt(alert_days_before, 10) || 3))
             : existing.alert_days_before,
       },
     });
@@ -99,11 +164,21 @@ router.put('/profile', async (req, res) => {
       entityType: 'USER',
       entityId: req.user.id,
       action: 'SETTINGS_UPDATED',
-      details: { currency: updated.currency, alert_days_before: updated.alert_days_before },
+      details: {
+        username: updated.username,
+        currency: updated.currency,
+        language: updated.language,
+        alert_days_before: updated.alert_days_before,
+        avatar_updated: avatar_url !== undefined,
+      },
     });
 
     res.json({
       message: "Paramètres mis à jour.",
+      username: updated.username,
+      email: updated.email,
+      avatar_url: updated.avatar_url,
+      language: updated.language,
       currency: updated.currency,
       alert_days_before: updated.alert_days_before,
       telegram_chat_id: updated.telegram_chat_id,
@@ -112,6 +187,133 @@ router.put('/profile', async (req, res) => {
   } catch (error) {
     console.error('[PUT /settings/profile] Erreur :', error);
     res.status(500).json({ error: "Erreur lors de la mise à jour des paramètres." });
+  }
+});
+
+
+function hashEmailChangeOtp(newEmail, code) {
+  return crypto
+    .createHash('sha256')
+    .update(`email-change:${String(newEmail).trim().toLowerCase()}:${String(code).trim()}`)
+    .digest('hex');
+}
+
+/**
+ * POST /api/settings/email/request-change
+ * Étape 1 : envoie un code OTP à 6 chiffres sur la nouvelle adresse email
+ * sans modifier l'email actuel tant que le code n'est pas validé.
+ */
+router.post('/email/request-change', async (req, res) => {
+  try {
+    const rawEmail = String(req.body?.new_email || '').trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      return res.status(400).json({ error: "Adresse email invalide." });
+    }
+
+    const currentUser = await prisma.user.findUnique({ where: { id: req.user.id } });
+    if (!currentUser) return res.status(404).json({ error: "Utilisateur introuvable." });
+
+    if (String(currentUser.email || '').trim().toLowerCase() === rawEmail) {
+      return res.status(400).json({ error: "Cette adresse email est déjà celle de votre compte." });
+    }
+
+    const taken = await prisma.user.findFirst({
+      where: {
+        id: { not: req.user.id },
+        email: { equals: rawEmail, mode: 'insensitive' },
+      },
+      select: { id: true },
+    });
+    if (taken) {
+      return res.status(409).json({ error: "Cette adresse email est déjà utilisée par un autre compte." });
+    }
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const otpHash = hashEmailChangeOtp(rawEmail, otpCode);
+    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+    await prisma.user.update({
+      where: { id: req.user.id },
+      data: {
+        email_otp_hash: otpHash,
+        email_otp_expires_at: expiresAt,
+      },
+    });
+
+    await sendVerificationOtpEmail(rawEmail, otpCode);
+
+    res.json({
+      message: `Un code de vérification à 6 chiffres a été envoyé à ${rawEmail}.`,
+      pending_email: rawEmail,
+    });
+  } catch (error) {
+    console.error('[POST /settings/email/request-change] Erreur :', error);
+    res.status(500).json({ error: "Impossible d'envoyer le code de vérification pour le moment." });
+  }
+});
+
+/**
+ * POST /api/settings/email/confirm-change
+ * Étape 2 : vérifie le code OTP lié à new_email, puis applique le changement d'email.
+ */
+router.post('/email/confirm-change', async (req, res) => {
+  try {
+    const rawEmail = String(req.body?.new_email || '').trim().toLowerCase();
+    const code = String(req.body?.code || '').trim();
+
+    if (!rawEmail || !/^\d{6}$/.test(code)) {
+      return res.status(400).json({ error: "Veuillez saisir le code à 6 chiffres reçu par email." });
+    }
+
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
+    if (!user) return res.status(404).json({ error: "Utilisateur introuvable." });
+
+    if (!user.email_otp_hash || !user.email_otp_expires_at || user.email_otp_expires_at < new Date()) {
+      return res.status(400).json({ error: "Code expiré ou inexistant. Demandez un nouveau code." });
+    }
+
+    const expectedHash = hashEmailChangeOtp(rawEmail, code);
+    if (expectedHash !== user.email_otp_hash) {
+      return res.status(400).json({ error: "Code de vérification incorrect." });
+    }
+
+    const taken = await prisma.user.findFirst({
+      where: {
+        id: { not: req.user.id },
+        email: { equals: rawEmail, mode: 'insensitive' },
+      },
+      select: { id: true },
+    });
+    if (taken) {
+      return res.status(409).json({ error: "Cette adresse email est déjà utilisée par un autre compte." });
+    }
+
+    const previousEmail = user.email;
+    const updated = await prisma.user.update({
+      where: { id: req.user.id },
+      data: {
+        email: rawEmail,
+        email_verified: true,
+        email_otp_hash: null,
+        email_otp_expires_at: null,
+      },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      entityType: 'USER',
+      entityId: req.user.id,
+      action: 'EMAIL_CHANGED',
+      details: { from: previousEmail, to: rawEmail },
+    });
+
+    res.json({
+      message: "Adresse email vérifiée et mise à jour avec succès.",
+      email: updated.email,
+    });
+  } catch (error) {
+    console.error('[POST /settings/email/confirm-change] Erreur :', error);
+    res.status(500).json({ error: "Erreur lors de la confirmation du nouvel email." });
   }
 });
 
@@ -451,15 +653,134 @@ router.get('/trash', async (req, res) => {
  */
 router.get('/activity', async (req, res) => {
   try {
-    const limit = Math.min(200, parseInt(req.query.limit || 50, 10));
+    const limit = Math.min(200, parseInt(req.query.limit || 80, 10));
+    const entityTypeFilter = req.query.entityType ? String(req.query.entityType).toUpperCase() : null;
 
     const logs = await prisma.activityLog.findMany({
-      where: { user_id: req.user.id },
+      where: {
+        user_id: req.user.id,
+        ...(entityTypeFilter && entityTypeFilter !== 'ALL' ? { entity_type: entityTypeFilter } : {}),
+      },
       orderBy: { created_at: 'desc' },
       take: limit,
     });
 
-    res.json(logs);
+    // Collecte des IDs par type pour résoudre les vrais noms en une seule passe SQL
+    const idsByType = {
+      CLIENT: new Set(),
+      ACCOUNT: new Set(),
+      SERVICE: new Set(),
+      SUBSCRIPTION: new Set(),
+      EXPENSE: new Set(),
+      PROFILE: new Set(),
+    };
+
+    for (const log of logs) {
+      if (idsByType[log.entity_type] && log.entity_id) {
+        idsByType[log.entity_type].add(log.entity_id);
+      }
+      const d = log.details && typeof log.details === 'object' ? log.details : {};
+      if (d.client_id) idsByType.CLIENT.add(d.client_id);
+      if (d.account_id) idsByType.ACCOUNT.add(d.account_id);
+      if (d.service_id) idsByType.SERVICE.add(d.service_id);
+      if (d.subscription_id) idsByType.SUBSCRIPTION.add(d.subscription_id);
+    }
+
+    const [clients, accounts, services, subscriptions, expenses, profiles] = await Promise.all([
+      idsByType.CLIENT.size
+        ? prisma.client.findMany({
+            where: { id: { in: [...idsByType.CLIENT] }, user_id: req.user.id },
+            select: { id: true, name: true, whatsapp_number: true },
+          })
+        : [],
+      idsByType.ACCOUNT.size
+        ? prisma.account.findMany({
+            where: { id: { in: [...idsByType.ACCOUNT] }, user_id: req.user.id },
+            select: { id: true, label: true, email: true, service: { select: { name: true } } },
+          })
+        : [],
+      idsByType.SERVICE.size
+        ? prisma.service.findMany({
+            where: { id: { in: [...idsByType.SERVICE] }, user_id: req.user.id },
+            select: { id: true, name: true },
+          })
+        : [],
+      idsByType.SUBSCRIPTION.size
+        ? prisma.subscription.findMany({
+            where: { id: { in: [...idsByType.SUBSCRIPTION] }, user_id: req.user.id },
+            select: {
+              id: true,
+              agreed_price: true,
+              client: { select: { name: true } },
+              service: { select: { name: true } },
+            },
+          })
+        : [],
+      idsByType.EXPENSE.size
+        ? prisma.expense.findMany({
+            where: { id: { in: [...idsByType.EXPENSE] }, user_id: req.user.id },
+            select: { id: true, category: true, amount: true, description: true },
+          })
+        : [],
+      idsByType.PROFILE.size
+        ? prisma.profile.findMany({
+            where: { id: { in: [...idsByType.PROFILE] }, account: { user_id: req.user.id } },
+            select: { id: true, name: true, account: { select: { label: true, email: true } } },
+          })
+        : [],
+    ]);
+
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    const accountMap = new Map(accounts.map((a) => [a.id, a]));
+    const serviceMap = new Map(services.map((s) => [s.id, s]));
+    const subMap = new Map(subscriptions.map((s) => [s.id, s]));
+    const expMap = new Map(expenses.map((e) => [e.id, e]));
+    const profMap = new Map(profiles.map((p) => [p.id, p]));
+
+    const enriched = logs.map((log) => {
+      const d = log.details && typeof log.details === 'object' ? log.details : {};
+      let targetLabel = null;
+
+      if (log.entity_type === 'CLIENT') {
+        const c = clientMap.get(log.entity_id);
+        targetLabel = c ? `${c.name} (${c.whatsapp_number})` : d.name || null;
+      } else if (log.entity_type === 'ACCOUNT') {
+        const a = accountMap.get(log.entity_id);
+        targetLabel = a
+          ? `${a.label || a.service?.name || 'Compte'} — ${a.email}`
+          : d.email || d.label || null;
+      } else if (log.entity_type === 'SERVICE') {
+        const s = serviceMap.get(log.entity_id);
+        targetLabel = s ? s.name : d.name || null;
+      } else if (log.entity_type === 'SUBSCRIPTION') {
+        const s = subMap.get(log.entity_id);
+        targetLabel = s
+          ? `${s.client?.name || 'Client'} • ${s.service?.name || 'Service'}`
+          : null;
+      } else if (log.entity_type === 'PAYMENT') {
+        const s = d.subscription_id ? subMap.get(d.subscription_id) : null;
+        targetLabel = s ? `${s.client?.name || 'Client'} • ${s.service?.name || 'Service'}` : null;
+      } else if (log.entity_type === 'EXPENSE') {
+        const e = expMap.get(log.entity_id);
+        targetLabel = e
+          ? `${e.category}${e.description ? ` (${e.description})` : ''}`
+          : d.category || null;
+      } else if (log.entity_type === 'PROFILE') {
+        const p = profMap.get(log.entity_id);
+        targetLabel = p
+          ? `${p.name} (${p.account?.label || p.account?.email || ''})`
+          : d.name || null;
+      } else if (log.entity_type === 'IMPORT') {
+        targetLabel = d.file || 'Sauvegarde V1';
+      }
+
+      return {
+        ...log,
+        target_label: targetLabel,
+      };
+    });
+
+    res.json(enriched);
   } catch (error) {
     console.error('[GET /settings/activity] Erreur :', error);
     res.status(500).json({ error: "Erreur lors du chargement du journal d'activité." });

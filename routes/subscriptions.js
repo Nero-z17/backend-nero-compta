@@ -197,7 +197,7 @@ router.post('/', async (req, res) => {
       unit_cost,
       start_date,
       initial_payment = 0,
-      payment_method = 'MTN_MOMO',
+      payment_method = 'ORANGE_MONEY',
       payment_reference,
       notes,
       metadata,
@@ -472,7 +472,7 @@ router.post('/:id/renew', async (req, res) => {
       unit_cost,
       profile_id,
       initial_payment,
-      payment_method = 'MTN_MOMO',
+      payment_method = 'ORANGE_MONEY',
       payment_reference,
     } = req.body;
 
@@ -862,6 +862,18 @@ router.put('/:id', async (req, res) => {
     // Recalcul automatique du statut de paiement si le prix négocié a changé
     const newPaymentStatus = computePaymentStatus(newPrice, existing.amount_paid);
 
+    // Le statut ACTIVE / EXPIRED est toujours dicté par la date de fin.
+    // Seuls les statuts exceptionnels SUSPENDED et CANCELLED sont posés manuellement.
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const autoDateStatus = newEndDate < startOfToday ? 'EXPIRED' : 'ACTIVE';
+    let resolvedStatus = autoDateStatus;
+    if (status === 'SUSPENDED' || status === 'CANCELLED') {
+      resolvedStatus = status;
+    } else if (status === undefined && (existing.status === 'SUSPENDED' || existing.status === 'CANCELLED')) {
+      resolvedStatus = existing.status;
+    }
+
     const updated = await prisma.subscription.update({
       where: { id },
       data: {
@@ -880,7 +892,7 @@ router.put('/:id', async (req, res) => {
             : existing.unit_cost,
         start_date: newStartDate,
         end_date: newEndDate,
-        status: status || existing.status,
+        status: resolvedStatus,
         payment_status: newPaymentStatus,
         notes: notes !== undefined ? notes : existing.notes,
       },

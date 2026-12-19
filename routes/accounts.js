@@ -35,6 +35,26 @@ function formatAccountWithSecrets(account) {
   };
 }
 
+/**
+ * Passe automatiquement en statut 'EXPIRED' tous les comptes encore marqués
+ * 'ACTIVE' dont la date de renouvellement (next_renewal_date) est strictement
+ * antérieure à aujourd'hui (00:00). Les comptes 'PAUSED' restent intouchés.
+ */
+async function syncExpiredAccounts(userId) {
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+
+  await prisma.account.updateMany({
+    where: {
+      user_id: userId,
+      deleted_at: null,
+      status: 'ACTIVE',
+      next_renewal_date: { lt: startOfToday },
+    },
+    data: { status: 'EXPIRED' },
+  });
+}
+
 // ============================================================================
 // 1. ROUTES PROFILS & SWAP (placées avant /:id pour éviter tout conflit Express)
 // ============================================================================
@@ -327,6 +347,8 @@ router.post('/renew-batch', async (req, res) => {
  */
 router.get('/', async (req, res) => {
   try {
+    await syncExpiredAccounts(req.user.id);
+
     const { serviceId, status, onlyDeleted } = req.query;
 
     const today = new Date();
@@ -553,6 +575,21 @@ router.put('/:id', async (req, res) => {
       }
     }
 
+    const resolvedNextRenewal =
+      next_renewal_date !== undefined
+        ? next_renewal_date
+          ? new Date(next_renewal_date)
+          : null
+        : existing.next_renewal_date;
+
+    // Statut calculé automatiquement par la date de renouvellement (hors PAUSED volontaire)
+    let resolvedStatus = existing.status;
+    if (existing.status !== 'PAUSED' && resolvedNextRenewal) {
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      resolvedStatus = resolvedNextRenewal < startOfToday ? 'EXPIRED' : 'ACTIVE';
+    }
+
     const updated = await prisma.account.update({
       where: { id },
       data: {
@@ -574,12 +611,8 @@ router.put('/:id', async (req, res) => {
               ? Math.min(31, Math.max(1, parseInt(billing_day, 10)))
               : null
             : existing.billing_day,
-        next_renewal_date:
-          next_renewal_date !== undefined
-            ? next_renewal_date
-              ? new Date(next_renewal_date)
-              : null
-            : existing.next_renewal_date,
+        next_renewal_date: resolvedNextRenewal,
+        status: resolvedStatus,
         notes: notes !== undefined ? notes : existing.notes,
         metadata: metadata !== undefined ? metadata : existing.metadata,
       },
@@ -613,8 +646,10 @@ router.patch('/:id/status', async (req, res) => {
     const { id } = req.params;
     const { status, next_renewal_date } = req.body;
 
-    if (!['ACTIVE', 'PAUSED', 'EXPIRED'].includes(status)) {
-      return res.status(400).json({ error: "Statut invalide (ACTIVE, PAUSED ou EXPIRED)." });
+    if (!['ACTIVE', 'PAUSED'].includes(status)) {
+      return res.status(400).json({
+        error: "Seule la mise en pause (PAUSED) ou la reprise (ACTIVE) est manuelle. Le statut Expiré est calculé automatiquement selon l'échéance.",
+      });
     }
 
     const existing = await prisma.account.findFirst({

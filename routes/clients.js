@@ -88,15 +88,35 @@ router.get('/', async (req, res) => {
       };
     });
 
-    // Filtre de recherche côté serveur (nom ou numéro WhatsApp sans espaces)
+    // Filtre de recherche universel côté serveur :
+    // - Nom, note
+    // - Numéro WhatsApp (début, milieu ou fin, chiffres seuls ou avec indicatif)
+    // - Service, compte fournisseur (email / label) ou profil lié aux abonnements
     if (search && search.trim()) {
       const q = search.trim().toLowerCase();
-      const qPhone = normalizePhone(search).toLowerCase();
-      enriched = enriched.filter(
-        (c) =>
-          c.name.toLowerCase().includes(q) ||
-          normalizePhone(c.whatsapp_number).toLowerCase().includes(qPhone)
-      );
+      const qDigits = search.replace(/\D/g, '');
+      enriched = enriched.filter((c) => {
+        if ((c.name || '').toLowerCase().includes(q)) return true;
+        if ((c.note || '').toLowerCase().includes(q)) return true;
+
+        const phoneRaw = (c.whatsapp_number || '').toLowerCase();
+        const phoneDigits = phoneRaw.replace(/\D/g, '');
+        if (phoneRaw.includes(q)) return true;
+        if (qDigits.length > 0 && phoneDigits.includes(qDigits)) return true;
+
+        return (c.subscriptions || []).some((s) => {
+          const serviceName = (s.service?.name || '').toLowerCase();
+          const profileName = (s.profile?.name || '').toLowerCase();
+          const accEmail = (s.profile?.account?.email || '').toLowerCase();
+          const accLabel = (s.profile?.account?.label || '').toLowerCase();
+          return (
+            serviceName.includes(q) ||
+            profileName.includes(q) ||
+            accEmail.includes(q) ||
+            accLabel.includes(q)
+          );
+        });
+      });
     }
 
     res.json(enriched);

@@ -565,7 +565,7 @@ router.post('/login', async (req, res) => {
 // ============================================================================
 router.post('/onboarding', verifyToken, async (req, res) => {
   try {
-    const { username, language = 'fr', currency = 'FCFA' } = req.body;
+    const { username, language = 'fr', currency = 'FCFA', services = [] } = req.body;
 
     if (!username || username.trim().length < 3) {
       return res.status(400).json({
@@ -588,16 +588,80 @@ router.post('/onboarding', verifyToken, async (req, res) => {
     }
 
     const chosenLang = language === 'en' ? 'en' : 'fr';
+    const cleanCurrency = typeof currency === 'string' && currency.trim() ? currency.trim().slice(0, 10) : 'FCFA';
+
+    // Validation et nettoyage des services de départ optionnels (max 15)
+    const normalizedServices = [];
+    if (Array.isArray(services) && services.length > 0) {
+      const seenNames = new Set();
+      const HEX_COLOR_RE = /^#[0-9A-Fa-f]{6}$/;
+
+      for (const item of services.slice(0, 15)) {
+        const rawName = typeof item === 'string' ? item : item?.name;
+        const cleanName = typeof rawName === 'string' ? rawName.trim().slice(0, 60) : '';
+        if (!cleanName) continue;
+
+        const key = cleanName.toLowerCase();
+        if (seenNames.has(key)) continue;
+        seenNames.add(key);
+
+        const rawType = typeof item === 'object' && item !== null ? item.type : 'ACCOUNT_BASED';
+        const cleanType = rawType === 'DIRECT' ? 'DIRECT' : 'ACCOUNT_BASED';
+
+        const rawColor = typeof item === 'object' && item !== null ? item.color : null;
+        const cleanColor = typeof rawColor === 'string' && HEX_COLOR_RE.test(rawColor.trim())
+          ? rawColor.trim()
+          : null;
+
+        let cleanSlots = null;
+        if (cleanType === 'ACCOUNT_BASED') {
+          const parsedSlots = Number(item?.default_slots_per_profile);
+          cleanSlots = Number.isInteger(parsedSlots) && parsedSlots >= 1 && parsedSlots <= 20 ? parsedSlots : 1;
+        }
+
+        normalizedServices.push({
+          name: cleanName,
+          type: cleanType,
+          color: cleanColor,
+          default_slots_per_profile: cleanSlots,
+        });
+      }
+    }
 
     const updatedUser = await prisma.user.update({
       where: { id: req.user.id },
       data: {
         username: cleanUsername,
         language: chosenLang,
-        currency: currency.trim() || 'FCFA',
+        currency: cleanCurrency,
         onboarding_completed: true,
       },
     });
+
+    // Création idempotente des services de départ choisis (sans doublons)
+    let createdServicesCount = 0;
+    if (normalizedServices.length > 0) {
+      const existingServices = await prisma.service.findMany({
+        where: { user_id: updatedUser.id, deleted_at: null },
+        select: { name: true },
+      });
+      const existingNames = new Set(existingServices.map((s) => s.name.trim().toLowerCase()));
+
+      const toCreate = normalizedServices
+        .filter((s) => !existingNames.has(s.name.toLowerCase()))
+        .map((s) => ({
+          user_id: updatedUser.id,
+          name: s.name,
+          type: s.type,
+          color: s.color,
+          default_slots_per_profile: s.default_slots_per_profile,
+        }));
+
+      if (toCreate.length > 0) {
+        const created = await prisma.service.createMany({ data: toCreate });
+        createdServicesCount = created.count;
+      }
+    }
 
     // Injection des 5 modèles WhatsApp par défaut dans la langue choisie
     await seedDefaultTemplatesForUser(updatedUser.id, chosenLang);
@@ -609,6 +673,7 @@ router.post('/onboarding', verifyToken, async (req, res) => {
       message: "Profil configuré avec succès.",
       token,
       user: formatPublicUser(updatedUser),
+      created_services_count: createdServicesCount,
     });
   } catch (error) {
     console.error('[POST /auth/onboarding] Erreur :', error);
